@@ -157,3 +157,23 @@ describe('welcome, reactions and effects', () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe('answers arrive as new messages', () => {
+  it('sends the answer first and then removes the status message', async () => {
+    const { resetRichBackoff, settle } = await import('../src/extras.js');
+    resetRichBackoff();
+    setRichEnabled(true);
+    const order: string[] = [];
+    const ctx = {
+      chat: { id: 1, type: 'private' },
+      reply: vi.fn(async () => (order.push('send'), { message_id: 60 })),
+      api: {
+        raw: { sendRichMessage: vi.fn(async () => (order.push('rich'), { message_id: 61 })) },
+        deleteMessage: vi.fn(async () => (order.push('delete'), true)),
+      },
+    } as never;
+    expect(await settle(ctx, 7, 'answer')).toBe(60);
+    expect(await deliver(ctx, { statusId: 8, classic: ['x'], rich: [{ html: '<p>x</p>', rtl: false }] })).toBe(61);
+    expect(order).toEqual(['send', 'delete', 'rich', 'delete']);
+  });
+});

@@ -79,7 +79,7 @@ const HTML = { parse_mode: 'HTML', link_preview_options: { is_disabled: true } }
 type BotContext = Context;
 
 interface RequestInput {
-  /** A "searching…" message already on screen; the answer replaces it in place. */
+  /** A "searching…" message already on screen; deleted once the answer is sent. */
   statusId?: number;
   query?: string;
   title?: string;
@@ -289,9 +289,9 @@ export function createBot(env: Env, cfg: Config, botInfo?: UserFromGetMe): Bot {
     if (parsed.action === 'y') {
       // Retry of a search that failed because the lyric sources were unreachable.
       await ctx.answerCallbackQuery({ text: 'Retrying…' }).catch(() => undefined);
-      const statusId = ctx.callbackQuery.message?.message_id;
-      await settle(ctx, statusId, M.SEARCHING);
-      await handleRequest(ctx, env, cfg, { query: session.query, ...(statusId ? { statusId } : {}) });
+      // Drop the "busy" message; the search sends its own status and a fresh answer.
+      await ctx.deleteMessage().catch(() => undefined);
+      await handleRequest(ctx, env, cfg, { query: session.query });
       return;
     }
     const track = trackOfSession(session);
@@ -535,8 +535,7 @@ async function sendTrack(
 
   // Cover, album and links come from Deezer (+ Spotify if configured); never wait long for them.
   const info = await withTimeout(musicInfoFor(env, settings, track), 3000);
-  const audioSent = info?.preview ? await sendPreviewAudio(ctx, env, info) : false;
-  const statusForLyrics = audioSent ? undefined : options.statusId;
+  if (info?.preview) await sendPreviewAudio(ctx, env, info);
 
   const searchSessionId =
     options.searchSessionId ??
@@ -561,7 +560,7 @@ async function sendTrack(
   const meta = metaOf(track, info, await botLink(ctx, env, track));
   // Rich (article-style) message first; the classic HTML renderer is the fallback.
   const lastMessageId = await deliver(ctx, {
-    ...(statusForLyrics ? { statusId: statusForLyrics } : {}),
+    ...(options.statusId ? { statusId: options.statusId } : {}),
     keyboard: lyricsKeyboard(sessionId, {
       languageName: language.nativeName,
       ...(searchSessionId ? { searchSessionId } : {}),
@@ -570,8 +569,6 @@ async function sendTrack(
     rich: lyricsRich(track, meta),
   });
   if (lastMessageId !== undefined) await setSessionMessageId(env.DB, sessionId, lastMessageId);
-  // The audio went out as its own message, so the "searching…" placeholder is no longer needed.
-  if (audioSent && options.statusId) await ctx.api.deleteMessage(chatId, options.statusId).catch(() => undefined);
   void react(ctx, '🔥');
 }
 

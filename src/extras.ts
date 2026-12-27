@@ -49,9 +49,8 @@ function replyParams(replyTo?: number): { reply_parameters?: { message_id: numbe
 }
 
 /**
- * Answers by editing the "searching…" message when there is one (so the user
- * saw a reply instantly), otherwise sends a fresh message (as a reply to
- * `replyTo` when given). Returns the id of the message that now holds `text`.
+ * Sends an answer as a NEW message (so the user gets a notification), then
+ * removes the "searching..." message it replaces. Returns the new message id.
  */
 export async function settle(
   ctx: Context,
@@ -59,28 +58,25 @@ export async function settle(
   text: string,
   extra: Extra = {},
 ): Promise<number> {
+  const id = await sendAnswer(ctx, text, extra);
+  await dropStatus(ctx, statusId);
+  return id;
+}
+
+/** Removes a temporary status message once its answer is on screen. */
+async function dropStatus(ctx: Context, statusId: number | undefined): Promise<void> {
   const chatId = chatIdOf(ctx);
+  if (!statusId || !chatId) return;
+  try {
+    await ctx.api.deleteMessage(chatId, statusId);
+  } catch (error) {
+    logError('status.delete', error);
+  }
+}
+
+async function sendAnswer(ctx: Context, text: string, extra: Extra): Promise<number> {
   const markup = extra.reply_markup ? { reply_markup: extra.reply_markup } : {};
   const parseFailure = (error: unknown) => error instanceof Error && /can't parse entities|can't find end/i.test(error.message);
-
-  if (statusId && chatId) {
-    try {
-      await ctx.api.editMessageText(chatId, statusId, text, { ...HTML, ...markup });
-      return statusId;
-    } catch (error) {
-      if (error instanceof Error && /message is not modified/i.test(error.message)) return statusId;
-      logError('settle', error);
-      if (parseFailure(error)) {
-        // Broken markup must never cost the user the answer: resend it as plain text.
-        try {
-          await ctx.api.editMessageText(chatId, statusId, stripHtml(text), { ...markup, link_preview_options: { is_disabled: true } });
-          return statusId;
-        } catch (plainError) {
-          logError('settle.plain', plainError);
-        }
-      }
-    }
-  }
   try {
     try {
       const sent = await ctx.reply(text, { ...HTML, ...markup, ...replyParams(extra.replyTo), ...effectParams(ctx, extra.effect) });
@@ -93,6 +89,7 @@ export async function settle(
     }
   } catch (error) {
     if (!parseFailure(error)) throw error;
+    // Broken markup must never cost the user the answer: send it as plain text.
     logError('settle.reply', error);
     const sent = await ctx.reply(stripHtml(text), {
       ...markup,
@@ -187,17 +184,6 @@ async function sendRichPart(
     if (/\(404:|unknown method|method not found/i.test(message)) richRetryAt = Date.now() + 60 * 60_000;
   };
 
-  if (options.statusId) {
-    try {
-      await raw.editMessageText?.({ chat_id: chatId, message_id: options.statusId, rich_message, ...markup });
-      return options.statusId;
-    } catch (error) {
-      if (error instanceof Error && /message is not modified/i.test(error.message)) return options.statusId;
-      logError('rich.edit', error);
-      markUnsupported(error);
-      // A plain "searching…" message may not be convertible: send a new one and drop the placeholder.
-    }
-  }
   try {
     let sent: { message_id: number } | undefined;
     try {
@@ -213,7 +199,7 @@ async function sendRichPart(
       sent = await raw.sendRichMessage?.({ chat_id: chatId, rich_message, ...markup, ...replyParams(options.replyTo) });
     }
     if (!sent) return null;
-    if (options.statusId) await ctx.api.deleteMessage(chatId, options.statusId).catch(() => undefined);
+    await dropStatus(ctx, options.statusId);
     return sent.message_id;
   } catch (error) {
     logError('rich.send', error);
@@ -224,7 +210,8 @@ async function sendRichPart(
 
 /**
  * Sends a result as a rich message when Telegram accepts it, otherwise as the classic
- * HTML messages. The first part replaces `statusId`; the keyboard sits on the last part.
+ * HTML messages. Answers are always new messages; `statusId` is deleted once the first
+ * part is out. The keyboard sits on the last part.
  * Returns the id of the last message sent.
  */
 export async function deliver(
