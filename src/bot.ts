@@ -8,6 +8,7 @@ import type { UserFromGetMe } from 'grammy/types';
 import { handleAdminCallback, handleAdminCommand, handleAdminText } from './admin.js';
 import {
   deliver,
+  botLink,
   metaOf,
   musicInfoFor,
   onCard,
@@ -41,12 +42,13 @@ import {
 } from './lib/format.js';
 import { buildFileInput, detectUrl, fetchId3Tags, resolveLink, type AudioMetadata } from './lib/identify.js';
 import { languageFor, TARGET_LANGUAGES } from './lib/languages.js';
-import { resolveCanonical } from './lib/music.js';
+import { resolveCanonical, type MusicInfo } from './lib/music.js';
 import { helpRich, lyricsRich, translationRich, welcomeRich } from './lib/rich.js';
 import { getTrackById, getTrackByMetadata, searchTracks } from './lib/lyrics.js';
 import * as M from './lib/messages.js';
 import { toSourceLines, type Translation } from './lib/prompt.js';
 import {
+  addToLibrary,
   applyCachePolicy,
   cacheGet,
   cachePolicy,
@@ -57,6 +59,7 @@ import {
   getSession,
   getShare,
   getTargetLang,
+  listLibrary,
   quotaUsed,
   refundQuota,
   saveShare,
@@ -64,22 +67,25 @@ import {
   setTargetLang,
   touchUser,
 } from './lib/store.js';
-import { buildSearchHints, decideMatch, faDigits, looksLikeLyrics, sha256Hex, sortRanked } from './lib/text.js';
+import { buildSearchHints, decideMatch, faDigits, looksLikeLyrics, sha256Hex, sortRanked, truncate } from './lib/text.js';
 import { isSearchPayload, type Session, type TrackSummary } from './lib/types.js';
 
 const PAGE_SIZE = 5;
 const SEARCH_RESULT_LIMIT = 12;
+const LIBRARY_PAGE_SIZE = 8;
 
 const HTML = { parse_mode: 'HTML', link_preview_options: { is_disabled: true } } as const;
 
 type BotContext = Context;
 
 interface RequestInput {
-  /** A "searching…" message already on screen; the answer replaces it in place. */
+  /** A "searching…" message already on screen; deleted once the answer is sent. */
   statusId?: number;
   query?: string;
   title?: string;
   artist?: string;
+  /** A media caption, tried only if the file's own tags lead nowhere. */
+  fallbackQuery?: string;
   /** Lyrics the user pasted instead of a song to look up. */
   lyrics?: string;
 }
@@ -169,7 +175,7 @@ export function createBot(env: Env, cfg: Config, botInfo?: UserFromGetMe): Bot {
       classic: [M.WELCOME],
       rich: welcomeRich(),
       effect: EFFECTS.party,
-      ...(isAdmin(cfg, ctx.from?.id) ? { keyboard: new InlineKeyboard().text('🛠 پنل مدیریت', 'a:home') } : {}),
+      keyboard: startKeyboard(isAdmin(cfg, ctx.from?.id)),
     });
   });
 
@@ -184,6 +190,10 @@ export function createBot(env: Env, cfg: Config, botInfo?: UserFromGetMe): Bot {
     });
   });
 
+  bot.command('library', async (ctx) => {
+    await showLibrary(ctx, env, 0, false);
+  });
+
   bot.command('lang', async (ctx) => {
     await sendLanguageMenu(ctx, env, cfg, false);
   });
@@ -195,7 +205,7 @@ export function createBot(env: Env, cfg: Config, botInfo?: UserFromGetMe): Bot {
   bot.on('message:text', async (ctx) => {
     const text = ctx.message.text.trim();
     if (text.startsWith('/')) {
-      await ctx.reply('این دستور رو نمی‌شناسم 🤔\nدستورها: /start | /help | /lang', HTML);
+      await ctx.reply('این دستور رو نمی‌شناسم 🤔\nدستورها: /start | /library | /help | /lang', HTML);
       return;
     }
     // A pending admin prompt takes the next plain message as its value.
@@ -223,6 +233,18 @@ export function createBot(env: Env, cfg: Config, botInfo?: UserFromGetMe): Bot {
     const data = ctx.callbackQuery.data;
     if (data.startsWith('a:')) {
       await handleAdminCallback(ctx, env, cfg, data);
+      return;
+    }
+    const libraryPage = /^lib:p:(\d{1,4})$/.exec(data);
+    if (libraryPage) {
+      await ctx.answerCallbackQuery();
+      await showLibrary(ctx, env, Number(libraryPage[1]), data !== 'lib:p:0' || isLibraryMessage(ctx));
+      return;
+    }
+    const libraryOpen = /^lib:o:([a-z0-9]{6,16})$/.exec(data);
+    if (libraryOpen) {
+      await ctx.answerCallbackQuery();
+      await openShared(ctx, env, cfg, true, libraryOpen[1] ?? '');
       return;
     }
     const languageMatch = /^l:([a-z]{2})$/.exec(data);
@@ -267,9 +289,9 @@ export function createBot(env: Env, cfg: Config, botInfo?: UserFromGetMe): Bot {
     if (parsed.action === 'y') {
       // Retry of a search that failed because the lyric sources were unreachable.
       await ctx.answerCallbackQuery({ text: 'Retrying…' }).catch(() => undefined);
-      const statusId = ctx.callbackQuery.message?.message_id;
-      await settle(ctx, statusId, M.SEARCHING);
-      await handleRequest(ctx, env, cfg, { query: session.query, ...(statusId ? { statusId } : {}) });
+      // Drop the "busy" message; the search sends its own status and a fresh answer.
+      await ctx.deleteMessage().catch(() => undefined);
+      await handleRequest(ctx, env, cfg, { query: session.query });
       return;
     }
     const track = trackOfSession(session);
@@ -333,7 +355,8 @@ async function handleMedia(ctx: BotContext, env: Env, cfg: Config): Promise<void
   const meta = mediaMetadata(message);
 
   let id3 = {};
-  const needsId3 = !caption && !meta.title && !meta.artist && Boolean(meta.fileId);
+  // The file's own tags come first, so read them whenever Telegram's are incomplete (videos carry no ID3).
+  const needsId3 = !message.video && (!meta.title || !meta.artist) && Boolean(meta.fileId);
   if (needsId3 && (meta.fileSize ?? 0) <= 20 * 1024 * 1024) {
     const fileUrl = await telegramFileUrl(cfg, meta.fileId ?? '');
     if (fileUrl) {
@@ -470,6 +493,10 @@ async function handleRequest(ctx: BotContext, env: Env, cfg: Config, input: Requ
       await settle(ctx, statusId, M.LYRICS_BUSY, retrySession ? { reply_markup: retryKeyboard('y', retrySession) } : {});
       return;
     }
+    if (input.fallbackQuery) {
+      await handleRequest(ctx, env, cfg, { query: input.fallbackQuery, ...(statusId ? { statusId } : {}) });
+      return;
+    }
     void react(ctx, '🤔');
     const anyTrack = found[0];
     await settle(ctx, statusId, anyTrack ? M.noLyricsFound(anyTrack) : M.notFound(displayQuery || '-'));
@@ -508,8 +535,7 @@ async function sendTrack(
 
   // Cover, album and links come from Deezer (+ Spotify if configured); never wait long for them.
   const info = await withTimeout(musicInfoFor(env, settings, track), 3000);
-  const audioSent = info?.preview ? await sendPreviewAudio(ctx, env, info) : false;
-  const statusForLyrics = audioSent ? undefined : options.statusId;
+  if (info?.preview) await sendPreviewAudio(ctx, env, info);
 
   const searchSessionId =
     options.searchSessionId ??
@@ -531,10 +557,10 @@ async function sendTrack(
     payload: { track, ...(searchSessionId ? { searchSid: searchSessionId } : {}) },
   });
 
-  const meta = metaOf(track, info);
+  const meta = metaOf(track, info, await botLink(ctx, env, track));
   // Rich (article-style) message first; the classic HTML renderer is the fallback.
   const lastMessageId = await deliver(ctx, {
-    ...(statusForLyrics ? { statusId: statusForLyrics } : {}),
+    ...(options.statusId ? { statusId: options.statusId } : {}),
     keyboard: lyricsKeyboard(sessionId, {
       languageName: language.nativeName,
       ...(searchSessionId ? { searchSessionId } : {}),
@@ -543,9 +569,6 @@ async function sendTrack(
     rich: lyricsRich(track, meta),
   });
   if (lastMessageId !== undefined) await setSessionMessageId(env.DB, sessionId, lastMessageId);
-  // The audio went out as its own message, so the "searching…" placeholder is no longer needed.
-  if (audioSent && options.statusId) await ctx.api.deleteMessage(chatId, options.statusId).catch(() => undefined);
-  await saveShare(env.DB, await shareIdFor(track), track).catch((error) => logError('share', error));
   void react(ctx, '🔥');
 }
 
@@ -565,12 +588,65 @@ async function openShared(ctx: BotContext, env: Env, cfg: Config, wantTranslatio
   }
   const settings = await loadSettings(env, cfg);
   const info = await withTimeout(musicInfoFor(env, settings, share.track), 3000);
-  const doc = translationDoc(share.track, share.translation, languageFor(share.language ?? 'fa').nativeName, metaOf(share.track, info));
-  const meta = metaOf(share.track, info);
-  await deliver(ctx, {
-    classic: paginate(doc),
-    rich: translationRich(share.track, share.translation, languageFor(share.language ?? 'fa').nativeName, meta),
+  const meta = metaOf(share.track, info, await botLink(ctx, env, share.track));
+  const language = languageFor(share.language ?? 'fa');
+  // A session puts the usual buttons back under a reopened translation.
+  const chatId = chatIdOf(ctx);
+  const sessionId = chatId
+    ? await createSession(env.DB, {
+        chatId,
+        userId: userIdOf(ctx),
+        mode: 'track',
+        query: share.track.trackName,
+        payload: { track: share.track },
+      })
+    : undefined;
+  const last = await deliver(ctx, {
+    ...(sessionId ? { keyboard: lyricsKeyboard(sessionId, { languageName: language.nativeName }) } : {}),
+    classic: paginate(translationDoc(share.track, share.translation, language.nativeName, meta)),
+    rich: translationRich(share.track, share.translation, language.nativeName, meta),
   });
+  if (sessionId && last !== undefined) await setSessionMessageId(env.DB, sessionId, last);
+}
+
+/** The label a translated song gets in the user's library. */
+function libraryEntry(track: TrackSummary, info: MusicInfo | null): { title: string; artist: string } {
+  if (track.source === 'user') {
+    const firstLine = (track.lyrics ?? '').split('\n').find((line) => line.trim()) ?? track.trackName;
+    return { title: truncate(firstLine.trim(), 40), artist: '' };
+  }
+  const meta = metaOf(track, info);
+  return { title: meta.title ?? track.trackName, artist: meta.artist ?? track.artistName };
+}
+
+/** True when the tapped button sits on a library page (so paging edits it in place). */
+function isLibraryMessage(ctx: BotContext): boolean {
+  const message = ctx.callbackQuery?.message as { text?: string } | undefined;
+  return Boolean(message?.text?.startsWith(M.LIBRARY_TITLE));
+}
+
+async function showLibrary(ctx: BotContext, env: Env, page: number, edit: boolean): Promise<void> {
+  await ensureSchema(env.DB);
+  const { items, total } = await listLibrary(env.DB, userIdOf(ctx), page, LIBRARY_PAGE_SIZE);
+  if (total === 0) {
+    await ctx.reply(M.LIBRARY_EMPTY, HTML);
+    return;
+  }
+  const pages = Math.ceil(total / LIBRARY_PAGE_SIZE);
+  const keyboard = new InlineKeyboard();
+  for (const item of items) {
+    const label = item.artist ? `${item.title} - ${item.artist}` : item.title;
+    keyboard.text(truncate(label, 52), `lib:o:${item.shareId}`).row();
+  }
+  if (page > 0) keyboard.text('◀️ صفحهٔ قبل', `lib:p:${page - 1}`);
+  if (page < pages - 1) keyboard.text('صفحهٔ بعد ▶️', `lib:p:${page + 1}`);
+  const options = { ...HTML, reply_markup: keyboard };
+  const text = M.libraryHeader(total, page + 1, pages);
+  if (edit && ctx.callbackQuery?.message) {
+    await ctx.editMessageText(text, options).catch((error) => logError('library.edit', error));
+    return;
+  }
+  await ctx.reply(text, options);
 }
 
 async function showCandidates(
@@ -730,10 +806,16 @@ async function onTranslate(ctx: BotContext, env: Env, cfg: Config, session: Sess
     spentQuota = false;
 
     const info = await withTimeout(musicInfoFor(env, settings, track), 2500);
-    await saveShare(env.DB, await shareIdFor(track), track, { value: translation, language: language.code }).catch(
-      (error) => logError('share', error),
-    );
-    const doc = translationDoc(track, translation, language.nativeName, metaOf(track, info));
+    const meta = metaOf(track, info, await botLink(ctx, env, track));
+    const shareId = await shareIdFor(track);
+    try {
+      await saveShare(env.DB, shareId, track, { value: translation, language: language.code });
+      // Remembered for /library.
+      await addToLibrary(env.DB, userId, shareId, libraryEntry(track, info));
+    } catch (error) {
+      logError('library', error);
+    }
+    const doc = translationDoc(track, translation, language.nativeName, meta);
     if (translation.missing > 0) doc.foot = `${M.partialNotice(translation.missing).trim()}\n${doc.foot}`;
     await deliver(ctx, {
       ...(placeholderId ? { statusId: placeholderId } : {}),
@@ -743,7 +825,7 @@ async function onTranslate(ctx: BotContext, env: Env, cfg: Config, session: Sess
         track,
         translation,
         language.nativeName,
-        metaOf(track, info),
+        meta,
         translation.missing > 0 ? M.partialNotice(translation.missing).trim() : '',
       ),
     });
@@ -780,6 +862,12 @@ async function sendLanguageMenu(ctx: BotContext, env: Env, cfg: Config, edit: bo
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
+
+function startKeyboard(admin: boolean): InlineKeyboard {
+  const keyboard = new InlineKeyboard().text(M.LIBRARY_BUTTON, 'lib:p:0');
+  if (admin) keyboard.row().text('🛠 پنل مدیریت', 'a:home');
+  return keyboard;
+}
 
 function userIdOf(ctx: BotContext): number {
   return ctx.from?.id ?? 0;

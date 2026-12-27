@@ -49,9 +49,8 @@ function replyParams(replyTo?: number): { reply_parameters?: { message_id: numbe
 }
 
 /**
- * Answers by editing the "searching…" message when there is one (so the user
- * saw a reply instantly), otherwise sends a fresh message (as a reply to
- * `replyTo` when given). Returns the id of the message that now holds `text`.
+ * Sends an answer as a NEW message (so the user gets a notification), then
+ * removes the "searching..." message it replaces. Returns the new message id.
  */
 export async function settle(
   ctx: Context,
@@ -59,28 +58,25 @@ export async function settle(
   text: string,
   extra: Extra = {},
 ): Promise<number> {
+  const id = await sendAnswer(ctx, text, extra);
+  await dropStatus(ctx, statusId);
+  return id;
+}
+
+/** Removes a temporary status message once its answer is on screen. */
+async function dropStatus(ctx: Context, statusId: number | undefined): Promise<void> {
   const chatId = chatIdOf(ctx);
+  if (!statusId || !chatId) return;
+  try {
+    await ctx.api.deleteMessage(chatId, statusId);
+  } catch (error) {
+    logError('status.delete', error);
+  }
+}
+
+async function sendAnswer(ctx: Context, text: string, extra: Extra): Promise<number> {
   const markup = extra.reply_markup ? { reply_markup: extra.reply_markup } : {};
   const parseFailure = (error: unknown) => error instanceof Error && /can't parse entities|can't find end/i.test(error.message);
-
-  if (statusId && chatId) {
-    try {
-      await ctx.api.editMessageText(chatId, statusId, text, { ...HTML, ...markup });
-      return statusId;
-    } catch (error) {
-      if (error instanceof Error && /message is not modified/i.test(error.message)) return statusId;
-      logError('settle', error);
-      if (parseFailure(error)) {
-        // Broken markup must never cost the user the answer: resend it as plain text.
-        try {
-          await ctx.api.editMessageText(chatId, statusId, stripHtml(text), { ...markup, link_preview_options: { is_disabled: true } });
-          return statusId;
-        } catch (plainError) {
-          logError('settle.plain', plainError);
-        }
-      }
-    }
-  }
   try {
     try {
       const sent = await ctx.reply(text, { ...HTML, ...markup, ...replyParams(extra.replyTo), ...effectParams(ctx, extra.effect) });
@@ -93,6 +89,7 @@ export async function settle(
     }
   } catch (error) {
     if (!parseFailure(error)) throw error;
+    // Broken markup must never cost the user the answer: send it as plain text.
     logError('settle.reply', error);
     const sent = await ctx.reply(stripHtml(text), {
       ...markup,
@@ -187,17 +184,6 @@ async function sendRichPart(
     if (/\(404:|unknown method|method not found/i.test(message)) richRetryAt = Date.now() + 60 * 60_000;
   };
 
-  if (options.statusId) {
-    try {
-      await raw.editMessageText?.({ chat_id: chatId, message_id: options.statusId, rich_message, ...markup });
-      return options.statusId;
-    } catch (error) {
-      if (error instanceof Error && /message is not modified/i.test(error.message)) return options.statusId;
-      logError('rich.edit', error);
-      markUnsupported(error);
-      // A plain "searching…" message may not be convertible: send a new one and drop the placeholder.
-    }
-  }
   try {
     let sent: { message_id: number } | undefined;
     try {
@@ -213,7 +199,7 @@ async function sendRichPart(
       sent = await raw.sendRichMessage?.({ chat_id: chatId, rich_message, ...markup, ...replyParams(options.replyTo) });
     }
     if (!sent) return null;
-    if (options.statusId) await ctx.api.deleteMessage(chatId, options.statusId).catch(() => undefined);
+    await dropStatus(ctx, options.statusId);
     return sent.message_id;
   } catch (error) {
     logError('rich.send', error);
@@ -224,7 +210,8 @@ async function sendRichPart(
 
 /**
  * Sends a result as a rich message when Telegram accepts it, otherwise as the classic
- * HTML messages. The first part replaces `statusId`; the keyboard sits on the last part.
+ * HTML messages. Answers are always new messages; `statusId` is deleted once the first
+ * part is out. The keyboard sits on the last part.
  * Returns the id of the last message sent.
  */
 export async function deliver(
@@ -297,9 +284,34 @@ export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | nul
   return Promise.race([promise, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
 }
 
-/** Short public id for the track's shared pages. */
+/**
+ * What tells one track apart from another. Pasted lyrics all share a placeholder
+ * title, so their text is part of the key; otherwise one person's paste would
+ * answer for another's.
+ */
+export async function contentKey(track: TrackSummary): Promise<string> {
+  return track.source === 'user'
+    ? `user|${await sha256Hex(track.lyrics ?? '')}`
+    : `${trackKey(track)}|${track.id ?? ''}`;
+}
+
+/** Short public id for a stored track. */
 export async function shareIdFor(track: TrackSummary): Promise<string> {
-  return (await sha256Hex(`${trackKey(track)}|${track.id ?? ''}`)).slice(0, 10);
+  return (await sha256Hex(await contentKey(track))).slice(0, 10);
+}
+
+/** Deep link that makes the bot send this track (audio and lyrics) to whoever taps it. */
+export async function botLink(ctx: Context, env: Env, track: TrackSummary): Promise<string | undefined> {
+  const username = ctx.me?.username;
+  if (!username) return undefined;
+  try {
+    const id = await shareIdFor(track);
+    await saveShare(env.DB, id, track);
+    return `https://t.me/${username}?start=l_${id}`;
+  } catch (error) {
+    logError('botLink', error);
+    return undefined;
+  }
 }
 
 export function musicInfoFor(
@@ -363,14 +375,14 @@ export async function sendPreviewAudio(ctx: Context, env: Env, info: MusicInfo):
 // Music card
 // ---------------------------------------------------------------------------
 
-export function metaOf(track: TrackSummary, info: MusicInfo | null): TrackMeta {
+export function metaOf(track: TrackSummary, info: MusicInfo | null, link?: string): TrackMeta {
   const identity = identityOf(track, info);
   return {
     title: identity.title,
     artist: identity.artist,
     ...(identity.album ? { album: identity.album } : {}),
     ...(identity.date ? { date: identity.date } : {}),
-    ...(identity.link ? { link: identity.link } : {}),
+    ...(link ? { link } : {}),
   };
 }
 
@@ -387,11 +399,8 @@ export async function onCard(ctx: Context, env: Env, cfg: Config, track: TrackSu
   // Links open the result inside the bot (deep link), never an external site.
   const bot = ctx.me.username;
   const deep = (kind: 'l' | 't') => `https://t.me/${bot}?start=${kind}_${id}`;
-  const listen = [
-    ...(info?.spotifyUrl ? [{ label: 'Spotify', url: info.spotifyUrl }] : []),
-    ...(info?.deezerUrl ? [{ label: 'Deezer', url: info.deezerUrl }] : []),
-  ];
-  const caption = cardCaption(track, metaOf(track, info), {
+  const listen = info?.spotifyUrl ? [{ label: 'Spotify', url: info.spotifyUrl }] : [];
+  const caption = cardCaption(track, metaOf(track, info, await botLink(ctx, env, track)), {
     lyrics: deep('l'),
     translation: deep('t'),
     listen,
@@ -504,9 +513,20 @@ export async function onInsight(
   const replyTo = ctx.callbackQuery?.message?.message_id;
   const statusId = await sendStatus(ctx, WORKING[kind], replyTo);
   const c: InsightContext = { ctx, env, cfg, kind, sessionId: session.id, replyTo, statusId };
+  try {
+    await runInsight(c, chatId, track);
+  } catch (error) {
+    // Whatever goes wrong while sending, never leave the "working..." message hanging.
+    logError(`insight.${kind}.send`, error);
+    await failWithRetry(c, M.PANEL_FAILED).catch(() => undefined);
+  }
+}
+
+async function runInsight(c: InsightContext, chatId: number, track: TrackSummary): Promise<void> {
+  const { ctx, env, cfg, kind, replyTo, statusId } = c;
 
   if (kind === 'story') {
-    const story = await cachedInsight<Story>(c, trackKey(track), (ai) => buildStory(ai, track, track.lyrics ?? ''));
+    const story = await cachedInsight<Story>(c, await insightKey(track), (ai) => buildStory(ai, track, track.lyrics ?? ''));
     if (story) {
       await sendDoc(c, storyDoc(track, story), { reuseStatus: true, rich: storyRich(track, story, M.confidenceLabel(story.confidence)) });
     }
@@ -514,7 +534,7 @@ export async function onInsight(
   }
 
   if (kind === 'words') {
-    const words = await cachedInsight<VocabWord[]>(c, trackKey(track), (ai) =>
+    const words = await cachedInsight<VocabWord[]>(c, await insightKey(track), (ai) =>
       buildVocabulary(ai, track, track.lyrics ?? ''),
     );
     if (words) await sendDoc(c, wordsDoc(track, words), { reuseStatus: true, rich: wordsRich(track, words) });
@@ -525,10 +545,10 @@ export async function onInsight(
   const settings = await loadSettings(env, cfg);
   const info = await withTimeout(musicInfoFor(env, settings, track), 5000);
   const name = info?.artist ?? track.artistName;
-  const artist: ArtistInfo = await findArtistInfo(env.DB, name, info?.artistId).catch((error) => {
+  const artist: ArtistInfo = (await withTimeout(findArtistInfo(env.DB, name, info?.artistId), 8000).catch((error) => {
     logError('artistInfo', error);
-    return { name, photos: [], albums: [] };
-  });
+    return null;
+  })) ?? { name, photos: [], albums: [] };
   const bio = await cachedInsight<ArtistBio>(
     c,
     normalize(name),
@@ -581,6 +601,11 @@ export async function onInsight(
       });
     }
   }
+}
+
+/** Same key as before for catalogue songs, so earlier cached answers stay valid. */
+async function insightKey(track: TrackSummary): Promise<string> {
+  return track.source === 'user' ? contentKey(track) : trackKey(track);
 }
 
 /** Session payload helper. */

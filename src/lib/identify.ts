@@ -252,23 +252,56 @@ function id3v2SizeOf(buf: Uint8Array): number {
   return 10 + size;
 }
 
+/** Camera and messenger default names ("video_2024-01-01", "audio", a hash) say nothing about the song. */
+function isJunkName(fileName: string): boolean {
+  const stem = fileName.replace(/\.[a-z0-9]{2,4}$/i, '').trim();
+  if (!/\p{L}/u.test(stem) || /^[a-f0-9-]{16,}$/i.test(stem)) return true;
+  return /^(\d+[\s._-]*)?(track|video|audio|vid|aud|voice|file|music|img|document|untitled|telegram|whatsapp (video|audio))?([\s._()\-:]|\d|at|am|pm)*$/i.test(
+    stem,
+  );
+}
+
+/** A tag that is only a channel handle or a web address is advertising, not a title. */
+function cleanTag(value: string | undefined): string | undefined {
+  const cleaned = value
+    ?.replace(/(https?:\/\/|t\.me\/|www\.)\S+/gi, ' ')
+    .replace(/(^|\s)@[a-z0-9_]{4,}/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned && /[\p{L}\p{N}]/u.test(cleaned) ? cleaned : undefined;
+}
+
+/** The first line of a caption that still says something once links, handles and hashtags are gone. */
+function captionQuery(caption: string | undefined): string | undefined {
+  for (const line of (caption ?? '').split(/\n+/)) {
+    const cleaned = cleanTag(line.replace(/(^|\s)#[\p{L}\p{N}_]+/gu, ' '));
+    if (cleaned) return cleaned.slice(0, 150);
+  }
+  return undefined;
+}
+
 /**
- * Builds the final search input. A caption always wins (that is what the user
- * typed), then Telegram's own audio metadata, then the file name, then ID3.
+ * Builds the search input. The file itself comes first (Telegram's audio tags,
+ * then ID3, then a meaningful file name); the caption is only the backup.
  */
 export function buildFileInput(options: {
   caption?: string;
   meta: AudioMetadata;
   id3?: Id3Tags;
-}): { query?: string; title?: string; artist?: string } {
-  const caption = options.caption?.trim();
+}): { query?: string; title?: string; artist?: string; fallbackQuery?: string } {
+  const { meta, id3 } = options;
+  const fromName = meta.fileName && !isJunkName(meta.fileName) ? meta.fileName : undefined;
+  const merged = withExtractedTitle({
+    title: cleanTag(meta.title) ?? cleanTag(id3?.title),
+    artist: cleanTag(meta.artist) ?? cleanTag(id3?.artist),
+    ...(fromName ? { fileName: fromName } : {}),
+  });
+  const title = cleanTag(merged.title);
+  const artist = cleanTag(merged.artist);
+  const caption = captionQuery(options.caption);
+  if (title) return { title, artist, ...(caption ? { fallbackQuery: caption } : {}) };
   if (caption) return { query: caption };
-
-  const meta = withExtractedTitle(options.meta);
-  const title = meta.title?.trim() || options.id3?.title?.trim();
-  const artist = meta.artist?.trim() || options.id3?.artist?.trim();
-  if (title || artist) return { title, artist };
-  return {};
+  return artist ? { artist } : {};
 }
 
 /** Small helper used by tests: how alike are two song labels. */

@@ -34,7 +34,7 @@ export function cardCaption(
       ? [`🔊 Listen on ${links.listen.map((item) => anchor(item.url, escapeHtml(item.label))).join(' | ')}`]
       : []),
   ];
-  return [...identityLines(track, meta), RULE, `<blockquote>${rows.join('\n')}</blockquote>`].join('\n');
+  return [...identityLines(track, meta), '', ...rows].join('\n');
 }
 
 const CONFIDENCE: Record<Story['confidence'], string> = {

@@ -88,13 +88,11 @@ describe('resolveLink', () => {
 });
 
 describe('buildFileInput', () => {
-  it('prefers the caption, then metadata, then ID3', () => {
-    expect(buildFileInput({ caption: 'Coldplay Yellow', meta: { title: 'A', artist: 'B' } })).toEqual({
-      query: 'Coldplay Yellow',
-    });
-    expect(buildFileInput({ meta: { title: 'Yellow', artist: 'Coldplay' } })).toEqual({
+  it('reads the file first: Telegram tags, then ID3, then the file name', () => {
+    expect(buildFileInput({ caption: 'join @mychannel', meta: { title: 'Yellow', artist: 'Coldplay' } })).toEqual({
       title: 'Yellow',
       artist: 'Coldplay',
+      fallbackQuery: 'join',
     });
     expect(buildFileInput({ meta: {}, id3: { title: 'Yellow', artist: 'Coldplay' } })).toEqual({
       title: 'Yellow',
@@ -105,6 +103,14 @@ describe('buildFileInput', () => {
       artist: 'Coldplay',
     });
     expect(buildFileInput({ meta: {} })).toEqual({});
+  });
+
+  it('falls back to the caption only when the file says nothing', () => {
+    for (const fileName of ['video_2024-01-01_12-30-00.mp4', 'audio.mp3', 'VID_20240101.mp4', '9f8c2a1b7d6e5f40.mp4']) {
+      expect(buildFileInput({ caption: 'Coldplay Yellow\n@channel', meta: { fileName } })).toEqual({
+        query: 'Coldplay Yellow',
+      });
+    }
   });
 });
 

@@ -34,6 +34,7 @@ export async function telegramApi<T>(
 
 export const BOT_COMMANDS = [
   { command: 'start', description: 'شروع و راهنمای ربات' },
+  { command: 'library', description: 'کتابخانهٔ موزیک‌های ترجمه‌شده' },
   { command: 'help', description: 'راهنمای کامل' },
   { command: 'lang', description: 'تغییر زبان مقصد' },
 ] as const;

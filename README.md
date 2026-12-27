@@ -45,7 +45,7 @@ Look how they shine for you
 
 **Input**
 - Song title (`Coldplay Yellow`), links (YouTube, YouTube Music, Spotify, SoundCloud, Deezer, Apple Music, Bandcamp),
-  audio files (caption → Telegram metadata → file name → **ID3 tags** read from the file), videos with a caption,
+  audio and video files (the file comes first: Telegram tags → **ID3 tags** → file name; the caption is the backup),
   or pasted lyrics.
 - Free-text queries are resolved to a clean *artist + title* through Deezer before the lyrics lookup, which makes
   exact lookups hit far more often.
@@ -53,7 +53,7 @@ Look how they shine for you
 **Output**
 - A status message right away, replaced in place by the result.
 - A 30-second **audio preview** with correct title, artist, album, cover (ID3 v2.3 tag + Telegram thumbnail).
-- A clean identity block (Track / Artist / Album / Date). The title links to Spotify (optional credentials) or Deezer.
+- A clean identity block (Track / Artist / Album / Date). The title is a deep link back into the bot, so whoever taps it gets the song and its lyrics.
 - **Line-by-line translation** (Persian today; the pipeline is language-agnostic) with the overall theme and mood,
   and the real meaning of metaphors in parentheses only where it matters.
 - Buttons under the lyrics:
@@ -114,7 +114,7 @@ Everything can be set from the admin panel; environment variables are the fallba
 | `AI_BASE_URL` | | `https://openrouter.ai/api/v1` | Any OpenAI-compatible endpoint. |
 | `AI_MODEL` | | `google/gemini-3.8-flash` | Model id (`vendor/model` on OpenRouter). |
 | `ADMIN_USER_ID` | | – | Numeric Telegram id(s), comma separated. Alternative to `/claim`. |
-| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | | – | Makes the title link to Spotify instead of Deezer. |
+| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | | – | Adds a "Listen on Spotify" link to the music card. |
 | `PUBLIC_URL` | | auto | Public origin of the Worker; detected from the first visit. |
 | `TELEGRAM_WEBHOOK_SECRET` | | derived | Defaults to a value derived from the bot token. |
 | `ADMIN_SECRET` | | – | Only for the manual `/admin/setup?key=…` page. |
@@ -123,6 +123,13 @@ Everything can be set from the admin panel; environment variables are the fallba
 | `TELEGRAM_API_ROOT` | | `https://api.telegram.org` | Only for tests/proxies. |
 
 For local development copy `.dev.vars.example` to `.dev.vars`.
+
+---
+
+## Speed
+
+On OpenRouter the bot switches model reasoning off (`reasoning: {enabled: false}`); models that require it are asked
+for the lowest effort instead.
 
 ---
 
@@ -137,7 +144,7 @@ For local development copy `.dev.vars.example` to `.dev.vars`.
 | 💾 Cache | On/off, lifetime of translations and lyrics (days, `0` = forever), prune expired, clear all |
 | 👮 Admins | List, add by numeric id, remove (ids from `ADMIN_USER_ID` are read-only) |
 | 📣 Announcements | Write an HTML message, send a test to yourself, broadcast to every user who started the bot (time-boxed rounds, resumable, blocked users are skipped) |
-| 🎧 Spotify | Client id/secret for Spotify links |
+| 🎧 Spotify | Client id/secret for the Spotify link on the music card |
 | ⏸ Maintenance | Regular users get a "back soon" message while admins keep working |
 | 🔗 Webhook | Public URL, re-register webhook and commands, last Telegram error and pending count |
 | 🩺 Diagnostics | Live check of Telegram, webhook, LRCLIB, lyrics.ovh and the AI provider with real status codes |
@@ -193,7 +200,7 @@ src/
    ├─ insights.ts      story, vocabulary and artist prompts + parsing
    ├─ format.ts        rendering layer: identity block, pagination, keyboards
    ├─ cards.ts         renderers for the extra panels
-   ├─ store.ts         D1 schema (created lazily), sessions, caches, quota, users, shares
+   ├─ store.ts         D1 schema (created lazily), sessions, caches, quota, users, shares, library
    ├─ settings.ts      runtime settings with env fallback
    ├─ admin-panel.ts   panel screens and callback parser
    └─ …                text normalisation, ID3 reader, link resolver, messages
@@ -215,6 +222,7 @@ Everything that is expensive or rate-limited is cached in D1 and **never expires
 | Story, vocabulary, artist biography | track / artist | the fallback bio (no AI) is **not** cached |
 | Audio preview | Deezer track id → Telegram `file_id` | resent instantly |
 | Button sessions | random id | 30 days |
+| Library (`/library`) | user + track | every song a user translated, to reopen any time |
 
 Admins can switch the cache off, set a lifetime in days (`0` = forever), prune expired rows or clear everything.
 The 10-minute cron removes expired rows only when a finite lifetime is configured.
