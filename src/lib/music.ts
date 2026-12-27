@@ -214,7 +214,6 @@ export interface TrackIdentity {
   artist: string;
   album?: string;
   date?: string;
-  link?: string;
 }
 
 /** The facts shown in the header: Deezer's canonical data when we have it, otherwise the lyric source's. */
@@ -224,19 +223,12 @@ export function identityOf(
 ): TrackIdentity {
   const artist = info?.artist ?? track.artistName;
   const album = info?.album ?? track.albumName;
-  const link = primaryLink(info);
   return {
     title: info?.title ?? cleanTitle(track.trackName, artist),
     artist,
     ...(album ? { album } : {}),
     ...(info?.releaseDate ? { date: info.releaseDate } : {}),
-    ...(link ? { link } : {}),
   };
-}
-
-/** The best link for the song title: Spotify when we found it, else Deezer. */
-export function primaryLink(info: MusicInfo | null | undefined): string | undefined {
-  return info?.spotifyUrl ?? info?.deezerUrl;
 }
 
 // ---------------------------------------------------------------------------

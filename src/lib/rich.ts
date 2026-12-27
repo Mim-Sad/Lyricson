@@ -220,7 +220,7 @@ export function welcomeRich(): RichPart[] {
         '<li>📜 <b>خودِ متن</b> - پیستش کن</li>' +
         '</ul>' +
         '<aside>بعد از متن اصلی، دکمهٔ «🇮🇷 ترجمهٔ خط‌به‌خط» را بزن؛ مفهوم کلی آهنگ و معنی استعاره‌ها هم می‌آید.</aside>' +
-        '<hr/><footer>/help راهنما | /lang زبان ترجمه</footer>',
+        '<hr/><footer>/library کتابخانه | /help راهنما | /lang زبان ترجمه</footer>',
     },
   ];
 }
@@ -243,7 +243,7 @@ export function helpRich(quotaLine: string, adminSection: boolean): RichPart[] {
         '<ul><li>«خواننده + اسم آهنگ» دقیق‌ترین ورودی است.</li><li>لینک خودش اسم و خواننده را می‌دهد.</li><li>فایل موزیک بهتر است تگ داشته باشد، وگرنه کپشن بگذار.</li></ul>' +
         `<aside>${esc(quotaLine)}</aside>` +
         (adminSection ? '<h3>🛠 ادمین</h3><p>/admin - هوش مصنوعی، کش، ادمین‌ها، اطلاع‌رسانی، حالت تعمیر و وبهوک.</p>' : '') +
-        '<hr/><footer>/lang - زبان ترجمه</footer>',
+        '<hr/><footer>/library - کتابخانهٔ من | /lang - زبان ترجمه</footer>',
     },
   ];
 }

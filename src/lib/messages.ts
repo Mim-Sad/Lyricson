@@ -19,7 +19,7 @@ export const WELCOME = `🎵 <b>${BOT_NAME}</b>
 
 بعد از متن اصلی، دکمهٔ <b>🇮🇷 ترجمهٔ خط‌به‌خط</b> رو بزن.
 
-/help راهنما | /lang زبان ترجمه`;
+/library کتابخانه | /help راهنما | /lang زبان ترجمه`;
 
 export const HELP = `📖 <b>راهنما</b>
 ------------
@@ -35,6 +35,7 @@ export const HELP = `📖 <b>راهنما</b>
 • فایل موزیک بهتره تگ داشته باشه، وگرنه کپشن بذار.
 
 <b>دستورها</b>
+/library - کتابخانهٔ من
 /lang - زبان ترجمه
 /help - همین راهنما`;
 
@@ -143,6 +144,7 @@ export const STORY_WORKING = '📖 دارم دربارهٔ داستان این �
 export const WORDS_WORKING = '🎓 دارم کلمه‌های ارزشمند متن رو انتخاب و مرتب می‌کنم…';
 export const ARTIST_WORKING = '👤 دارم دربارهٔ هنرمند تحقیق می‌کنم…';
 
+export const PANEL_FAILED = '😕 ارسال جواب به مشکل خورد؛ دوباره امتحان کن.';
 export const SHARE_MISSING = '😕 این کارت دیگر در دسترس نیست؛ اسم موزیک را دوباره بفرست.';
 export const NO_TRANSLATION_YET = '🌐 هنوز ترجمه‌ای برای این موزیک ساخته نشده؛ متن را می‌فرستم و با دکمهٔ «ترجمه» می‌توانی بگیری.';
 
@@ -152,4 +154,15 @@ export function confidenceLabel(level: 'high' | 'medium' | 'low'): string {
     : level === 'low'
       ? '⚠️ اطلاعات محدود بود؛ با احتیاط بخوان'
       : '〰️ ترکیبی از منابع و دانش عمومی';
+}
+
+export const LIBRARY_BUTTON = '📚 کتابخانهٔ من';
+export const LIBRARY_TITLE = '📚 کتابخانهٔ من';
+export const LIBRARY_EMPTY = `📚 <b>کتابخانهٔ من</b>
+
+هنوز موزیکی ترجمه نکرده‌ای. هر موزیکی که ترجمه کنی این‌جا می‌ماند.`;
+
+export function libraryHeader(total: number, page: number, pages: number): string {
+  const pageLine = pages > 1 ? `\nصفحهٔ ${page} از ${pages}` : '';
+  return `📚 <b>کتابخانهٔ من</b>\n${total} موزیک ترجمه‌شده${pageLine}\nبرای دیدن دوباره یکی را انتخاب کن 👇`;
 }

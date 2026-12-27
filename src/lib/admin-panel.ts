@@ -461,7 +461,7 @@ function spotifyPanel(snapshot: SettingsSnapshot): AdminPanel {
     '',
     `• وضعیت: ${snapshot.spotify ? '✅ تنظیم شده' : '⛔️ تنظیم نشده'}`,
     '',
-    'با این دو مقدار، اسم موزیک در پیام به لینک اسپاتیفای وصل می‌شود. بدون آن لینک Deezer استفاده می‌شود.',
+    'با این دو مقدار، کارت موزیک یک لینک «Listen on Spotify» هم می‌گیرد. اسم موزیک همیشه به خود ربات لینک می‌شود.',
     'از developer.spotify.com ← Dashboard ← Create app (رایگان) ← Client ID و Client Secret را بگیر.',
   ].join('\n');
   return { text, keyboard };

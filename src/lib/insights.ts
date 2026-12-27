@@ -46,7 +46,14 @@ async function ask(
   ai: AiConfig,
   system: string,
   user: string,
-  options: { web?: boolean; maxTokens?: number } = {},
+  options: {
+    web?: boolean;
+    maxTokens?: number;
+    /** Absolute time (ms) this request must be done by. */
+    deadline?: number;
+    /** If the model writes prose instead of JSON, keep the prose under this key rather than failing. */
+    proseKey?: string;
+  } = {},
 ): Promise<Ask> {
   const base: Record<string, unknown> = {
     model: ai.model,
@@ -65,8 +72,9 @@ async function ask(
   }
   attempts.push({ body: { ...base, response_format: { type: 'json_object' } }, share: 0.8 }, { body: base, share: 1 });
 
-  const deadline = Date.now() + BUDGET_MS;
+  const deadline = options.deadline ?? Date.now() + BUDGET_MS;
   let lastError: unknown;
+  let prose: Ask | null = null;
   for (const attempt of attempts) {
     const remaining = deadline - Date.now();
     if (remaining < 4_000) break;
@@ -75,6 +83,10 @@ async function ask(
       const content = contentFromChat(response);
       const data = content ? extractJson(content) : null;
       if (!data || typeof data !== 'object') {
+        const written = content?.trim() ?? '';
+        if (options.proseKey && written.length > 80 && !/^[`{\[]/.test(written)) {
+          prose = { data: { [options.proseKey]: written, confidence: 'low' }, sources: [] };
+        }
         lastError = new UserFacingError('جواب مدل قابل خواندن نبود.', 'AI_UNREADABLE', (content ?? '').slice(0, 200));
         continue;
       }
@@ -93,6 +105,7 @@ async function ask(
       }
     }
   }
+  if (prose) return prose;
   if (lastError instanceof UserFacingError && lastError.code === 'AI_UNREADABLE') {
     throw new UserFacingError('مدل این بار جواب ساختارمند نداد؛ دوباره امتحان کن.', 'AI_UNREADABLE', lastError.detail);
   }
@@ -145,7 +158,7 @@ export async function buildStory(
       'Return JSON: {"summary": string (2-4 sentences, max 600 chars), ' +
       '"points": [{"title": string, "text": string}] (3 to 5 items: e.g. "پشت‌صحنه", "از زبان هنرمند", "برداشت طرفداران", "دریافت و تأثیر"), ' +
       '"confidence": "high"|"medium"|"low"}',
-    { web: true, maxTokens: 2500 },
+    { web: true, maxTokens: 2500, proseKey: 'summary' },
   );
   const record = (data ?? {}) as Record<string, unknown>;
   const points = Array.isArray(record.points)
@@ -158,7 +171,7 @@ export async function buildStory(
         .slice(0, 5)
     : [];
   const confidence = record.confidence === 'high' || record.confidence === 'low' ? record.confidence : 'medium';
-  const summary = text(record.summary, 700);
+  const summary = text(record.summary, points.length > 0 ? 700 : 2000);
   if (!summary && points.length === 0) {
     throw new UserFacingError('چیز قابل‌اتکایی دربارهٔ داستان این موزیک پیدا نشد.', 'STORY_EMPTY');
   }
@@ -213,14 +226,19 @@ const PERSIAN_RULE =
   'Write ONLY in Persian (Farsi) script; proper names may stay in Latin script. Never answer in English.';
 
 /** One short, search-free request that turns English material into a Persian biography. */
-async function writePersianBio(ai: AiConfig, name: string, material: string): Promise<ArtistBio> {
+async function writePersianBio(
+  ai: AiConfig,
+  name: string,
+  material: string,
+  deadline: number,
+): Promise<ArtistBio> {
   const { data } = await ask(
     ai,
     `${SYSTEM_COMMON}\n${PERSIAN_RULE}`,
     `Artist: ${name}\nMaterial (may be English):\n${material.slice(0, 2400)}\n\n` +
       'Using only this material, return JSON: {"caption": string (one paragraph, max 700 chars), ' +
       '"bio": string (2-4 short paragraphs separated by blank lines, max 1800 chars)}',
-    { maxTokens: 2500 },
+    { maxTokens: 2500, deadline },
   );
   const record = (data ?? {}) as Record<string, unknown>;
   const bio = text(record.bio, 2400);
@@ -230,6 +248,8 @@ async function writePersianBio(ai: AiConfig, name: string, material: string): Pr
 }
 
 export async function buildArtistBio(ai: AiConfig, artist: ArtistInfo): Promise<ArtistBio> {
+  // Every attempt shares one deadline so Cloudflare never cuts the answer off midway.
+  const deadline = Date.now() + 30_000;
   const facts = [
     artist.wikiExtract ? `Wikipedia summary: ${artist.wikiExtract.slice(0, 1800)}` : '',
     artist.fans ? `Deezer fans: ${artist.fans}` : '',
@@ -248,7 +268,7 @@ export async function buildArtistBio(ai: AiConfig, artist: ArtistInfo): Promise<
       `Artist: ${artist.name}\n${facts}\n\n` +
         'Return JSON: {"caption": string (one tight paragraph, max 700 chars: who they are, genre, origin, what they are known for), ' +
         '"bio": string (a complete biography in 3-5 short paragraphs separated by blank lines: early life and formation, career milestones and key albums, style and influences, notable achievements; max 2200 chars)}',
-      { web: true, maxTokens: 3500 },
+      { web: true, maxTokens: 3500, deadline: deadline - 9_000 },
     );
     const record = (data ?? {}) as Record<string, unknown>;
     const bio = text(record.bio, 2600);
@@ -262,14 +282,19 @@ export async function buildArtistBio(ai: AiConfig, artist: ArtistInfo): Promise<
 
   // The model sometimes answers in English; one cheap pass turns it into Persian.
   if (result && !looksPersian(result.bio)) {
-    result = { ...(await writePersianBio(ai, artist.name, `${result.bio}\n${result.caption}`)), sources: result.sources };
+    try {
+      const persian = await writePersianBio(ai, artist.name, `${result.bio}\n${result.caption}`, deadline);
+      result = { ...persian, sources: result.sources };
+    } catch {
+      // Keep what we have: an English biography beats an error.
+    }
   }
   if (result) return result;
 
   // No usable answer: build a Persian bio from the facts we already hold.
   const material = [artist.wikiExtract ?? '', artist.fans ? `Deezer fans: ${artist.fans}` : ''].filter(Boolean).join('\n');
   if (!material) throw new UserFacingError('اطلاعات کافی دربارهٔ این هنرمند پیدا نشد.', 'ARTIST_EMPTY');
-  return { ...(await writePersianBio(ai, artist.name, material)), sources: wiki };
+  return { ...(await writePersianBio(ai, artist.name, material, deadline)), sources: wiki };
 }
 
 /** Last resort when even the model is unreachable: Wikipedia's summary as it is. Better than nothing. */

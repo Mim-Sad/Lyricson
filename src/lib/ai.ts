@@ -259,6 +259,38 @@ function headersFor(ai: AiConfig): Record<string, string> {
   return headers;
 }
 
+/**
+ * Thinking is switched off for speed. Models where it is mandatory answer 400,
+ * so we step down (off -> lowest effort -> provider default) and remember it.
+ * Only OpenRouter understands the unified `reasoning` field.
+ */
+const REASONING_LEVELS = [{ enabled: false }, { effort: 'low' }, null] as const;
+const reasoningLevel = new Map<string, number>();
+
+async function sendChat(
+  ai: AiConfig,
+  body: Record<string, unknown>,
+  fetcher: typeof fetch,
+  timeoutMs: number,
+): Promise<Response> {
+  let level = ai.provider === 'openrouter' ? (reasoningLevel.get(ai.model) ?? 0) : REASONING_LEVELS.length - 1;
+  const signal = AbortSignal.timeout(timeoutMs);
+  for (;;) {
+    const reasoning = REASONING_LEVELS[level];
+    const response = await fetcher(`${ai.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: headersFor(ai),
+      body: JSON.stringify(reasoning ? { ...body, reasoning } : body),
+      signal,
+    });
+    if (response.status !== 400 || !reasoning) return response;
+    const detail = await response.clone().text().catch(() => '');
+    if (!/reasoning|thinking/i.test(detail)) return response;
+    level += 1;
+    reasoningLevel.set(ai.model, level);
+  }
+}
+
 export async function postChat(
   ai: AiConfig,
   body: Record<string, unknown>,
@@ -267,12 +299,7 @@ export async function postChat(
 ): Promise<ChatResponse> {
   let response: Response;
   try {
-    response = await fetcher(`${ai.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: headersFor(ai),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    response = await sendChat(ai, body, fetcher, timeoutMs);
   } catch (error) {
     const timedOut = error instanceof Error && /abort|timeout/i.test(error.message);
     throw new UserFacingError(
@@ -434,17 +461,17 @@ export async function testAiConnection(
   if (!ai.baseUrl) return { ok: false, latencyMs: 0, model: ai.model, detail: 'آدرس سرویس تنظیم نشده' };
 
   try {
-    const response = await fetcher(`${ai.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: headersFor(ai),
-      body: JSON.stringify({
+    const response = await sendChat(
+      ai,
+      {
         model: ai.model,
         temperature: 0,
         max_tokens: 64,
         messages: [{ role: 'user', content: 'Reply with the single word: OK' }],
-      }),
-      signal: AbortSignal.timeout(20_000),
-    });
+      },
+      fetcher,
+      20_000,
+    );
     const latencyMs = Date.now() - started;
     if (!response.ok) {
       const detail = await response.text().catch(() => '');

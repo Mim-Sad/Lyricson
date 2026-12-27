@@ -81,3 +81,13 @@ CREATE TABLE IF NOT EXISTS users (
   blocked      INTEGER NOT NULL DEFAULT 0,
   notified_for TEXT
 );
+
+-- Songs each user has translated (/library).
+CREATE TABLE IF NOT EXISTS library (
+  user_id    INTEGER NOT NULL,
+  share_id   TEXT NOT NULL,
+  title      TEXT NOT NULL,
+  artist     TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, share_id)
+);

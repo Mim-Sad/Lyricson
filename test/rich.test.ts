@@ -117,7 +117,7 @@ describe('welcome, reactions and effects', () => {
     expect(html).toContain('<h1>🎵 Lyricson</h1>');
     expect(html).toContain('<ul>');
     expect(html).toContain('<aside>');
-    expect(html).toContain('<footer>/help');
+    expect(html).toContain('<footer>/library');
     expect(helpRich('quota 3/40', true)[0]?.html).toContain('/admin');
     expect(helpRich('quota 3/40', false)[0]?.html).not.toContain('/admin');
   });

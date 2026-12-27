@@ -3,7 +3,7 @@ import { artistBioDoc, artistCaption, cardCaption, storyDoc, wordsDoc } from '..
 import { extractJson } from '../src/lib/ai.js';
 import { paginate } from '../src/lib/format.js';
 import { buildStory, buildVocabulary, cleanAiText } from '../src/lib/insights.js';
-import { cleanTitle, findMusicInfo, identityOf, primaryLink, withId3Tags } from '../src/lib/music.js';
+import { cleanTitle, findMusicInfo, identityOf, withId3Tags } from '../src/lib/music.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -43,7 +43,7 @@ describe('findMusicInfo', () => {
     album: { id: 5, title: 'Vessel', cover_xl: 'https://img/xl.jpg', cover_medium: 'https://img/m.jpg' },
   });
 
-  it('picks the matching Deezer track and prefers Spotify for the link', async () => {
+  it('picks the matching Deezer track and adds the Spotify link', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
@@ -60,7 +60,7 @@ describe('findMusicInfo', () => {
     const info = await findMusicInfo(NO_DB, { trackName: 'Truce', artistName: 'twenty one pilots' }, { id: 'a', secret: 'b' });
     expect(info?.title).toBe('Truce');
     expect(info?.album).toBe('Vessel');
-    expect(primaryLink(info)).toBe('https://open.spotify.com/track/x');
+    expect(info?.spotifyUrl).toBe('https://open.spotify.com/track/x');
   });
 
   it('returns null rather than a wrong song', async () => {
@@ -68,10 +68,10 @@ describe('findMusicInfo', () => {
     expect(await findMusicInfo(NO_DB, { trackName: 'Truce', artistName: 'twenty one pilots' })).toBeNull();
   });
 
-  it('falls back to the Deezer link without Spotify credentials', async () => {
+  it('has no Spotify link without credentials', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ data: [hit('Truce', 'twenty one pilots')] })));
     const info = await findMusicInfo(NO_DB, { trackName: 'Truce', artistName: 'twenty one pilots' });
-    expect(primaryLink(info)).toBe('https://www.deezer.com/track/7');
+    expect(info?.spotifyUrl).toBeUndefined();
   });
 });
 
@@ -126,11 +126,12 @@ describe('card renderers', () => {
     const caption = cardCaption(TRACK, { date: '2026-01-30' }, {
       lyrics: 'https://t.me/bot?start=l_abc123',
       translation: 'https://t.me/bot?start=t_abc123',
-      listen: [{ label: 'Deezer', url: 'https://www.deezer.com/track/1' }],
+      listen: [{ label: 'Spotify', url: 'https://open.spotify.com/track/1' }],
     });
     expect(caption).toContain('🎧 <b>Track:</b> Act Accordingly');
     expect(caption).toContain('📅 <b>Date:</b> 2026-01-30');
-    expect(caption).toContain('<blockquote>');
+    expect(caption).not.toContain('------');
+    expect(caption).not.toContain('<blockquote>');
     expect(caption).toContain('https://t.me/bot?start=t_abc123');
     expect(caption).not.toMatch(/[۰-۹]/);
   });
@@ -172,7 +173,8 @@ describe('metadata cleanup', () => {
       { trackName: 'Coldplay - Yellow', artistName: 'Coldplay', albumName: 'Coldplay - Yellow' },
       { deezerId: 1, title: 'Yellow', artist: 'Coldplay', album: 'Parachutes', releaseDate: '2000-07-10', deezerUrl: 'https://d/1' },
     );
-    expect(identity).toMatchObject({ title: 'Yellow', album: 'Parachutes', date: '2000-07-10', link: 'https://d/1' });
+    expect(identity).toMatchObject({ title: 'Yellow', album: 'Parachutes', date: '2000-07-10' });
+    expect(identity).not.toHaveProperty('link');
     expect(identityOf({ trackName: 'Coldplay - Yellow', artistName: 'Coldplay' }, null).title).toBe('Yellow');
   });
 });
@@ -253,5 +255,14 @@ describe('resilience helpers', () => {
     );
     expect(await resolveCanonical(NO_DB, 'Truce twenty one pilots')).toEqual({ title: 'Truce', artist: 'twenty one pilots' });
     expect(await resolveCanonical(NO_DB, 'completely unrelated words here')).toBeNull();
+  });
+});
+
+describe('pasted lyrics', () => {
+  it('keeps two pastes apart even though they share a placeholder title', async () => {
+    const { contentKey, shareIdFor } = await import('../src/extras.js');
+    const paste = (lyrics: string) => ({ trackName: 'x', artistName: 'Ali', lyrics, source: 'user' as const });
+    expect(await shareIdFor(paste('first text'))).not.toBe(await shareIdFor(paste('second text')));
+    expect(await contentKey(paste('first text'))).toBe(await contentKey(paste('first text')));
   });
 });

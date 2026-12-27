@@ -64,6 +64,14 @@ const SCHEMA: string[] = [
      blocked INTEGER NOT NULL DEFAULT 0,
      notified_for TEXT
    )`,
+  `CREATE TABLE IF NOT EXISTS library (
+     user_id INTEGER NOT NULL,
+     share_id TEXT NOT NULL,
+     title TEXT NOT NULL,
+     artist TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     PRIMARY KEY (user_id, share_id)
+   )`,
   `CREATE TABLE IF NOT EXISTS admin_state (
      user_id INTEGER PRIMARY KEY,
      action TEXT NOT NULL,
@@ -513,4 +521,55 @@ export async function markNotified(
     )
     .bind(userId, broadcastId)
     .run();
+}
+
+// ---------------------------------------------------------------------------
+// Library (the songs each user has translated)
+// ---------------------------------------------------------------------------
+
+export interface LibraryItem {
+  shareId: string;
+  title: string;
+  artist: string;
+}
+
+/** Adds a song, or moves it back to the top when it is translated again. */
+export async function addToLibrary(
+  db: D1Database,
+  userId: number,
+  shareId: string,
+  entry: { title: string; artist: string },
+): Promise<void> {
+  await ensureSchema(db);
+  await db
+    .prepare(
+      `INSERT INTO library (user_id, share_id, title, artist, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT(user_id, share_id) DO UPDATE SET title = excluded.title, artist = excluded.artist,
+         created_at = excluded.created_at`,
+    )
+    .bind(userId, shareId, entry.title, entry.artist, nowSeconds())
+    .run();
+}
+
+export async function listLibrary(
+  db: D1Database,
+  userId: number,
+  page: number,
+  pageSize: number,
+): Promise<{ items: LibraryItem[]; total: number }> {
+  await ensureSchema(db);
+  const count = await db
+    .prepare('SELECT COUNT(*) AS total FROM library WHERE user_id = ?1')
+    .bind(userId)
+    .first<{ total: number }>();
+  const rows = await db
+    .prepare(
+      'SELECT share_id, title, artist FROM library WHERE user_id = ?1 ORDER BY created_at DESC, share_id LIMIT ?2 OFFSET ?3',
+    )
+    .bind(userId, pageSize, page * pageSize)
+    .all<{ share_id: string; title: string; artist: string }>();
+  return {
+    total: Number(count?.total ?? 0),
+    items: (rows.results ?? []).map((row) => ({ shareId: row.share_id, title: row.title, artist: row.artist })),
+  };
 }

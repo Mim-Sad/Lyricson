@@ -297,9 +297,34 @@ export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | nul
   return Promise.race([promise, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
 }
 
-/** Short public id for the track's shared pages. */
+/**
+ * What tells one track apart from another. Pasted lyrics all share a placeholder
+ * title, so their text is part of the key; otherwise one person's paste would
+ * answer for another's.
+ */
+export async function contentKey(track: TrackSummary): Promise<string> {
+  return track.source === 'user'
+    ? `user|${await sha256Hex(track.lyrics ?? '')}`
+    : `${trackKey(track)}|${track.id ?? ''}`;
+}
+
+/** Short public id for a stored track. */
 export async function shareIdFor(track: TrackSummary): Promise<string> {
-  return (await sha256Hex(`${trackKey(track)}|${track.id ?? ''}`)).slice(0, 10);
+  return (await sha256Hex(await contentKey(track))).slice(0, 10);
+}
+
+/** Deep link that makes the bot send this track (audio and lyrics) to whoever taps it. */
+export async function botLink(ctx: Context, env: Env, track: TrackSummary): Promise<string | undefined> {
+  const username = ctx.me?.username;
+  if (!username) return undefined;
+  try {
+    const id = await shareIdFor(track);
+    await saveShare(env.DB, id, track);
+    return `https://t.me/${username}?start=l_${id}`;
+  } catch (error) {
+    logError('botLink', error);
+    return undefined;
+  }
 }
 
 export function musicInfoFor(
@@ -363,14 +388,14 @@ export async function sendPreviewAudio(ctx: Context, env: Env, info: MusicInfo):
 // Music card
 // ---------------------------------------------------------------------------
 
-export function metaOf(track: TrackSummary, info: MusicInfo | null): TrackMeta {
+export function metaOf(track: TrackSummary, info: MusicInfo | null, link?: string): TrackMeta {
   const identity = identityOf(track, info);
   return {
     title: identity.title,
     artist: identity.artist,
     ...(identity.album ? { album: identity.album } : {}),
     ...(identity.date ? { date: identity.date } : {}),
-    ...(identity.link ? { link: identity.link } : {}),
+    ...(link ? { link } : {}),
   };
 }
 
@@ -387,11 +412,8 @@ export async function onCard(ctx: Context, env: Env, cfg: Config, track: TrackSu
   // Links open the result inside the bot (deep link), never an external site.
   const bot = ctx.me.username;
   const deep = (kind: 'l' | 't') => `https://t.me/${bot}?start=${kind}_${id}`;
-  const listen = [
-    ...(info?.spotifyUrl ? [{ label: 'Spotify', url: info.spotifyUrl }] : []),
-    ...(info?.deezerUrl ? [{ label: 'Deezer', url: info.deezerUrl }] : []),
-  ];
-  const caption = cardCaption(track, metaOf(track, info), {
+  const listen = info?.spotifyUrl ? [{ label: 'Spotify', url: info.spotifyUrl }] : [];
+  const caption = cardCaption(track, metaOf(track, info, await botLink(ctx, env, track)), {
     lyrics: deep('l'),
     translation: deep('t'),
     listen,
@@ -504,9 +526,20 @@ export async function onInsight(
   const replyTo = ctx.callbackQuery?.message?.message_id;
   const statusId = await sendStatus(ctx, WORKING[kind], replyTo);
   const c: InsightContext = { ctx, env, cfg, kind, sessionId: session.id, replyTo, statusId };
+  try {
+    await runInsight(c, chatId, track);
+  } catch (error) {
+    // Whatever goes wrong while sending, never leave the "working..." message hanging.
+    logError(`insight.${kind}.send`, error);
+    await failWithRetry(c, M.PANEL_FAILED).catch(() => undefined);
+  }
+}
+
+async function runInsight(c: InsightContext, chatId: number, track: TrackSummary): Promise<void> {
+  const { ctx, env, cfg, kind, replyTo, statusId } = c;
 
   if (kind === 'story') {
-    const story = await cachedInsight<Story>(c, trackKey(track), (ai) => buildStory(ai, track, track.lyrics ?? ''));
+    const story = await cachedInsight<Story>(c, await insightKey(track), (ai) => buildStory(ai, track, track.lyrics ?? ''));
     if (story) {
       await sendDoc(c, storyDoc(track, story), { reuseStatus: true, rich: storyRich(track, story, M.confidenceLabel(story.confidence)) });
     }
@@ -514,7 +547,7 @@ export async function onInsight(
   }
 
   if (kind === 'words') {
-    const words = await cachedInsight<VocabWord[]>(c, trackKey(track), (ai) =>
+    const words = await cachedInsight<VocabWord[]>(c, await insightKey(track), (ai) =>
       buildVocabulary(ai, track, track.lyrics ?? ''),
     );
     if (words) await sendDoc(c, wordsDoc(track, words), { reuseStatus: true, rich: wordsRich(track, words) });
@@ -525,10 +558,10 @@ export async function onInsight(
   const settings = await loadSettings(env, cfg);
   const info = await withTimeout(musicInfoFor(env, settings, track), 5000);
   const name = info?.artist ?? track.artistName;
-  const artist: ArtistInfo = await findArtistInfo(env.DB, name, info?.artistId).catch((error) => {
+  const artist: ArtistInfo = (await withTimeout(findArtistInfo(env.DB, name, info?.artistId), 8000).catch((error) => {
     logError('artistInfo', error);
-    return { name, photos: [], albums: [] };
-  });
+    return null;
+  })) ?? { name, photos: [], albums: [] };
   const bio = await cachedInsight<ArtistBio>(
     c,
     normalize(name),
@@ -581,6 +614,11 @@ export async function onInsight(
       });
     }
   }
+}
+
+/** Same key as before for catalogue songs, so earlier cached answers stay valid. */
+async function insightKey(track: TrackSummary): Promise<string> {
+  return track.source === 'user' ? contentKey(track) : trackKey(track);
 }
 
 /** Session payload helper. */
